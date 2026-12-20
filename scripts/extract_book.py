@@ -2,6 +2,9 @@
 """Extract a book file into chapter-sized UTF-8 text for deep reading.
 
 Stdlib only for EPUB / HTML / TXT. PDF uses pypdf or PyMuPDF if installed.
+
+v2 adds: robust chapter splitting (bare "第N章" lines, TOC de-duplication,
+over-split guard), source anchors, PDF page map, and a reading-progress ledger.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import json
 import re
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -22,9 +26,20 @@ HEADING_RE = re.compile(
     r"PART\s+[0-9IVXLC]+[.\s].+)$"
 )
 
+# 正文标题常是裸文本行「第1章」，标题在下一行；目录区则有「第1章　标题」。
+BARE_CHAPTER_RE = re.compile(
+    r"(?m)^\s*(第[零〇一二三四五六七八九十百千0-9]+章)\s*$"
+)
+
 CN_CHAPTER_RE = re.compile(
     r"(第[零〇一二三四五六七八九十百千0-9]+章[ \t　]*[^\n]{0,80})"
 )
+
+CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+CN_UNITS = {"十": 10, "百": 100, "千": 1000}
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -41,6 +56,48 @@ def unescape(text: str) -> str:
     return html_lib.unescape(text)
 
 
+def cn_to_int(s: str) -> int | None:
+    """中文数字转阿拉伯数字；混合或超出表则返回 None。"""
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    total, section, number = 0, 0, 0
+    seen = False
+    for ch in s:
+        if ch in CN_DIGITS:
+            number = CN_DIGITS[ch]
+            seen = True
+        elif ch in CN_UNITS:
+            unit = CN_UNITS[ch]
+            section += (number or 1) * unit
+            number = 0
+            seen = True
+        else:
+            return None
+    return section + number if seen else None
+
+
+def parse_chapter_no(title: str) -> int | None:
+    """从标题里解析章号，用于目录/正文去重。前言等返回 None。"""
+    m = re.search(r"第\s*([零〇一二三四五六七八九十百千0-9]+)\s*章", title)
+    if m:
+        return cn_to_int(m.group(1))
+    m = re.search(r"\b(?:CHAPTER|Chapter|PART|Part)\s+([0-9IVXLC]+)\b", title)
+    if m:
+        token = m.group(1)
+        if token.isdigit():
+            return int(token)
+        roman = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
+        total, prev = 0, 0
+        for ch in reversed(token.upper()):
+            v = roman.get(ch, 0)
+            total += v if v >= prev else -v
+            prev = max(prev, v)
+        return total or None
+    return None
+
+
 def html_to_text(raw: str) -> str:
     raw = re.sub(r"(?is)<script[^>]*>.*?</script>", "", raw)
     raw = re.sub(r"(?is)<style[^>]*>.*?</style>", "", raw)
@@ -50,8 +107,11 @@ def html_to_text(raw: str) -> str:
     raw = re.sub(r"(?i)</h2>", "\n\n", raw)
     raw = re.sub(r"(?i)<h3[^>]*>", "\n\n### ", raw)
     raw = re.sub(r"(?i)</h3>", "\n\n", raw)
+    # 关键修复：只有 heading/chapter 类才升为章标题。
+    # 旧版把 class 含 title 的 <p> 也升成 # ，导致「小节标题」被当成章，
+    # 《纳瓦尔宝典》被切成 153 个几十字的碎片。
     raw = re.sub(
-        r'(?i)<p[^>]*class="[^"]*(?:heading|title|chapter)[^"]*"[^>]*>',
+        r'(?i)<p[^>]*class="[^"]*(?:heading|chapter)[^"]*"[^>]*>',
         "\n\n# ",
         raw,
     )
@@ -142,7 +202,6 @@ def extract_epub(path: Path) -> tuple[str, dict]:
             try:
                 data = zf.read(href)
             except KeyError:
-                # some EPUBs encode spaces
                 alt = href.replace("%20", " ")
                 try:
                     data = zf.read(alt)
@@ -177,17 +236,24 @@ def extract_html(path: Path) -> tuple[str, dict]:
 
 
 def extract_pdf(path: Path) -> tuple[str, dict]:
+    page_map: list[dict] = []
     try:
         from pypdf import PdfReader  # type: ignore
     except ImportError:
         PdfReader = None  # type: ignore
     if PdfReader is not None:
         reader = PdfReader(str(path))
-        pages = []
+        pages, cursor = [], 0
         for i, page in enumerate(reader.pages):
             t = page.extract_text() or ""
+            page_map.append({"page": i + 1, "start": cursor, "end": cursor + len(t)})
             pages.append(t)
-        return "\n\n".join(pages), {"format": "pdf", "engine": "pypdf", "pages": len(pages)}
+            cursor += len(t) + 2  # "\n\n".join 的分隔
+        text = "\n\n".join(pages)
+        return text, {
+            "format": "pdf", "engine": "pypdf", "pages": len(pages),
+            "page_map": page_map,
+        }
     try:
         import fitz  # type: ignore
     except ImportError:
@@ -196,61 +262,163 @@ def extract_pdf(path: Path) -> tuple[str, dict]:
             "  pip install pypdf\n  pip install pymupdf"
         )
     doc = fitz.open(str(path))
-    pages = [page.get_text() for page in doc]
-    return "\n\n".join(pages), {"format": "pdf", "engine": "pymupdf", "pages": len(pages)}
+    pages, cursor = [], 0
+    for i, page in enumerate(doc):
+        t = page.get_text()
+        page_map.append({"page": i + 1, "start": cursor, "end": cursor + len(t)})
+        pages.append(t)
+        cursor += len(t) + 2
+    return "\n\n".join(pages), {
+        "format": "pdf", "engine": "pymupdf", "pages": len(pages),
+        "page_map": page_map,
+    }
 
 
-def split_chapters(text: str) -> list[dict]:
-    matches = list(HEADING_RE.finditer(text))
-    if len(matches) < 3:
-        matches = list(CN_CHAPTER_RE.finditer(text))
+def collect_anchors(text: str) -> list[dict]:
+    """收集章标题候选，含正文裸行「第N章」。"""
+    anchors: list[dict] = []
+    for m in HEADING_RE.finditer(text):
+        title = re.sub(r"\s+", " ", m.group(0)).strip(" #")
+        anchors.append({
+            "pos": m.start(), "title": title,
+            "no": parse_chapter_no(title), "kind": "heading",
+        })
+    for m in BARE_CHAPTER_RE.finditer(text):
+        tail = text[m.end(): m.end() + 200]
+        nxt = re.search(r"[^\n\s][^\n]{0,80}", tail)
+        title = m.group(1)
+        if nxt and nxt.group(0).strip() and parse_chapter_no(nxt.group(0)) is None:
+            title = title + "　" + nxt.group(0).strip()
+        anchors.append({
+            "pos": m.start(), "title": title[:120],
+            "no": parse_chapter_no(m.group(1)), "kind": "bare",
+        })
+    anchors.sort(key=lambda a: a["pos"])
+    return anchors
 
-    if len(matches) < 2:
-        size = 12000
-        chunks = []
-        for i in range(0, len(text), size):
-            piece = text[i : i + size]
-            chunks.append(
-                {
-                    "id": i // size + 1,
-                    "title": f"Section {i // size + 1}",
-                    "start": i,
-                    "end": i + len(piece),
-                    "char_count": len(piece),
-                }
-            )
-        return chunks
 
-    starts = [m.start() for m in matches]
-    titles = [re.sub(r"\s+", " ", m.group(0)).strip(" #") for m in matches]
-    if starts[0] > 0:
-        starts = [0] + starts
-        titles = ["Front matter"] + titles
+def dedupe_anchors(anchors: list[dict], text_len: int) -> list[dict]:
+    """同一章号在目录区和正文各出现一次时，保留正文那次（到下一锚点更远）。"""
+    for i, a in enumerate(anchors):
+        a["gap"] = (anchors[i + 1]["pos"] if i + 1 < len(anchors) else text_len) - a["pos"]
+    groups: dict[int, list[dict]] = {}
+    for a in anchors:
+        if a["no"] is not None:
+            groups.setdefault(a["no"], []).append(a)
+    keep: set[int] = set()
+    for items in groups.values():
+        if len(items) == 1:
+            keep.add(id(items[0]))
+            continue
+        best = max(items, key=lambda a: (a["gap"], a["pos"]))
+        keep.add(id(best))
+    return [a for a in anchors if a["no"] is None or id(a) in keep]
 
+
+def drop_toc_clusters(anchors: list[dict]) -> list[dict]:
+    """删掉连成一串、间距极小的目录残留锚点。"""
+    if len(anchors) < 6:
+        return anchors
+    gaps = sorted(a["gap"] for a in anchors[:-1] if a["gap"] > 0)
+    median = gaps[len(gaps) // 2]
+    threshold = max(60, median * 0.08)
+    kept = [a for i, a in enumerate(anchors) if a["gap"] >= threshold or i == len(anchors) - 1]
+    return kept if len(kept) >= 2 else anchors
+
+
+def build_chapters(anchors: list[dict], text_len: int) -> list[dict]:
     chapters = []
-    for i, start in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(text)
-        body = text[start:end]
-        chapters.append(
-            {
-                "id": i + 1,
-                "title": titles[i][:120],
-                "start": start,
-                "end": end,
-                "char_count": len(body),
-            }
-        )
+    for i, a in enumerate(anchors):
+        start = a["pos"]
+        end = anchors[i + 1]["pos"] if i + 1 < len(anchors) else text_len
+        chapters.append({
+            "id": i + 1,
+            "anchor": f"ch{i + 1:03d}",
+            "title": a["title"][:120],
+            "start": start,
+            "end": end,
+            "char_count": end - start,
+            "source_kind": a["kind"],
+        })
     return chapters
+
+
+def fixed_chunks(text: str, size: int = 12000) -> list[dict]:
+    chapters = []
+    for i in range(0, len(text), size):
+        piece = text[i: i + size]
+        chapters.append({
+            "id": i // size + 1,
+            "anchor": f"ch{i // size + 1:03d}",
+            "title": f"Section {i // size + 1}",
+            "start": i, "end": i + len(piece),
+            "char_count": len(piece), "source_kind": "fixed-chunk",
+        })
+    return chapters
+
+
+def split_chapters(text: str) -> tuple[list[dict], str]:
+    """返回 (chapters, strategy)，strategy 便于自检。"""
+    anchors = drop_toc_clusters(dedupe_anchors(collect_anchors(text), len(text)))
+    strategy = "headings"
+
+    if len(anchors) < 2:
+        return fixed_chunks(text), "fixed-chunk (no headings found)"
+
+    chapters = build_chapters(anchors, len(text))
+
+    # 自检 1：过度切章 —— 中位章长太短，说明把小节标题当章了。
+    lengths = sorted(c["char_count"] for c in chapters)
+    median_len = lengths[len(lengths) // 2]
+    if len(chapters) >= 15 and median_len < 1500:
+        chapters = fixed_chunks(text)
+        strategy = f"fixed-chunk (over-split guard: median {median_len} chars)"
+
+    # 自检 2：切不动 —— 第一章吞掉绝大部分正文，说明正文裸章号没被识别。
+    elif len(chapters) >= 2 and chapters[0]["char_count"] > len(text) * 0.6:
+        bare = drop_toc_clusters(dedupe_anchors(
+            [a for a in collect_anchors(text) if a["kind"] == "bare"], len(text)
+        ))
+        if len(bare) >= 2:
+            chapters = build_chapters(bare, len(text))
+            strategy = "bare-chapter-lines (first-chapter swallow guard)"
+        else:
+            chapters = fixed_chunks(text)
+            strategy = "fixed-chunk (swallow guard, no bare lines)"
+
+    return chapters, strategy
+
+
+def write_progress(out_dir: Path, meta: dict, chapters: list[dict], source: Path) -> None:
+    title = str(meta.get("title") or source.stem).replace("|", "\\|")
+    lines = [
+        f"# 阅读进度 · 《{title}》",
+        "",
+        f"- 源文件：`{source}`",
+        f"- 总章数：{len(chapters)}　总字数：{meta.get('char_count', 0)}",
+        f"- 最后更新：{datetime.now().strftime('%Y-%m-%d %H:%M')}",
+        "",
+        "| 章 | 标题 | 锚点 | 字数 | 状态 | 略读原因 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for ch in chapters:
+        t = ch["title"].replace("|", "\\|")[:60]
+        lines.append(
+            f"| {ch['id']:03d} | {t} | {ch['anchor']} | {ch['char_count']} | 未读 | |"
+        )
+    (out_dir / "progress.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def write_outputs(out_dir: Path, text: str, meta: dict, source: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    chapters = split_chapters(text)
+    chapters, strategy = split_chapters(text)
+    page_map = meta.pop("page_map", None)
     meta = {
         **meta,
         "source": str(source),
         "char_count": len(text),
         "chapter_count": len(chapters),
+        "split_strategy": strategy,
     }
     (out_dir / "full_text.txt").write_text(text, encoding="utf-8")
     (out_dir / "meta.json").write_text(
@@ -259,12 +427,17 @@ def write_outputs(out_dir: Path, text: str, meta: dict, source: Path) -> None:
     (out_dir / "chapters.json").write_text(
         json.dumps(chapters, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if page_map:
+        (out_dir / "page_map.json").write_text(
+            json.dumps(page_map, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    write_progress(out_dir, meta, chapters, source)
 
     chap_dir = out_dir / "chapters"
     chap_dir.mkdir(exist_ok=True)
-    previews = ["# Chapter preview\n"]
+    previews = [f"# Chapter preview\n\n- split strategy: `{strategy}`\n"]
     for ch in chapters:
-        body = text[ch["start"] : ch["end"]]
+        body = text[ch["start"]: ch["end"]]
         num = f"{ch['id']:03d}"
         safe = slugify(ch["title"])
         (chap_dir / f"{num}_{safe}.txt").write_text(body, encoding="utf-8")
@@ -272,7 +445,7 @@ def write_outputs(out_dir: Path, text: str, meta: dict, source: Path) -> None:
         tail = body[-500:].replace("\n", " ").strip() if len(body) > 1300 else ""
         previews.append(
             f"\n## {ch['id']}. {ch['title']}\n"
-            f"- chars: {ch['char_count']}\n"
+            f"- anchor: {ch['anchor']}   chars: {ch['char_count']}\n"
             f"- file: chapters/{num}_{safe}.txt\n"
             f"- head: {head}\n"
             + (f"- tail: {tail}\n" if tail else "")
@@ -290,7 +463,9 @@ def main() -> None:
     if not source.is_file():
         die(f"not a file: {source}")
     suffix = source.suffix.lower()
-    if suffix == ".epub":
+    if suffix in {".epub", ".mobi", ".azw3"}:
+        if suffix != ".epub":
+            die(f"{suffix} needs a converter to EPUB first (e.g. calibre ebook-convert)")
         text, meta = extract_epub(source)
     elif suffix == ".pdf":
         text, meta = extract_pdf(source)
